@@ -1,0 +1,21 @@
+[package]
+name = "guacview"
+description = "A window showing a Guacamole connection, with its mouse and keyboard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+clap = { workspace = true, features = ["derive", "error-context", "help", "std", "usage"] }
+guactun.workspace = true
+gtk4.workspace = true
+image = { workspace = true, features = ["png"] }
+libadwaita.workspace = true
+rpassword.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "fs", "io-util"] }
+
+[dev-dependencies]
+futures-util = { workspace = true, features = ["sink", "std"] }
+image = { workspace = true, features = ["png"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+tokio-tungstenite.workspace = true

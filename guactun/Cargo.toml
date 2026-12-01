@@ -1,0 +1,18 @@
+[package]
+name = "guactun"
+description = "Client of the Apache Guacamole protocol, for servers reachable over HTTP"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+reqwest = { workspace = true, features = ["json", "form", "query", "rustls-no-provider"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "net", "macros"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
