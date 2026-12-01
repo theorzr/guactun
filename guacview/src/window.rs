@@ -10,9 +10,10 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
 
-use gtk4::gio::ApplicationFlags;
+use gtk4::gio::{ApplicationFlags, Cancellable};
 use gtk4::glib::{self, Propagation, SendWeakRef};
 use gtk4::cairo::{Filter, Format, ImageSurface};
+use gtk4::gdk::{Key, ModifierType};
 use gtk4::{ApplicationWindow, Box as Container, Button, DrawingArea, Entry, Label};
 use gtk4::{Orientation, PasswordEntry, Window};
 use gtk4::{EventControllerKey, EventControllerMotion, EventControllerScroll};
@@ -179,6 +180,10 @@ struct State {
     /// The keys held, with the keysym each was pressed as: a key is released as it was
     /// pressed, whatever it would be now, so that none stays held on the server.
     held: Vec<(u32, u32)>,
+    /// Whether the clipboard of the user is being read to be sent before a paste, the keys
+    /// pressed meanwhile being kept in `deferred` to go after it.
+    pasting: bool,
+    deferred: Vec<(u32, u32, bool)>,
     /// Counts the changes of size, so that only the last of a burst is sent.
     resizes: u64,
     scratch: Vec<u32>,
@@ -209,6 +214,11 @@ impl State {
 
     fn handle_key(&mut self, keysym: u32, keycode: u32, pressed: bool) {
 
+        if self.pasting {
+            self.deferred.push((keysym, keycode, pressed));
+            return;
+        }
+
         let held = self.held.iter().position(|(code, _)| *code == keycode);
 
         // A key released is released as it was pressed.
@@ -223,6 +233,21 @@ impl State {
         }
 
         self.send(Instruction::Key { keysym, pressed });
+
+    }
+
+    /// Send the text of the clipboard of the user, then the keys that waited for it.
+    fn finish_paste(&mut self, text: Option<String>) {
+
+        self.pasting = false;
+
+        if let Some(text) = text {
+            let _ = self.input.send(Outgoing::Clipboard(text));
+        }
+
+        for (keysym, keycode, pressed) in std::mem::take(&mut self.deferred) {
+            self.handle_key(keysym, keycode, pressed);
+        }
 
     }
 
@@ -369,9 +394,14 @@ fn refresh(window: &ApplicationWindow, picture: &Mutex<Picture>, ui: &Ui) {
 
     let has_sprite = picture.cursor.width > 0;
     let prompts = std::mem::take(&mut picture.prompts);
+    let clipboard = picture.clipboard.take();
     drop(picture);
 
     window.set_title(Some(&title));
+
+    if let Some(text) = clipboard {
+        window.clipboard().set_text(&text);
+    }
 
     if let Some(area) = ui.area.upgrade() {
         area.set_cursor_from_name(has_sprite.then_some("none"));
@@ -512,6 +542,8 @@ pub fn open(
         buttons: 0,
         wheel: 0.0,
         held: Vec::new(),
+        pasting: false,
+        deferred: Vec::new(),
         resizes: 0,
         scratch: Vec::new(),
         surfaces: Vec::new(),
@@ -608,10 +640,29 @@ pub fn open(
     keys.set_propagation_phase(PropagationPhase::Capture);
 
     let key_down = Rc::clone(&state);
-    keys.connect_key_pressed(move |_, key, keycode, _| {
+    let paste_area = area.clone();
+    keys.connect_key_pressed(move |_, key, keycode, modifiers| {
+
         let Some(keysym) = keysym_of(key) else { return Propagation::Proceed };
+        let is_paste = modifiers.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::v | Key::V);
+
+        // The text of the user is given to the remote desktop only when they paste: the
+        // key goes after it, so that what is pasted is that text.
+        if is_paste && !key_down.borrow().pasting {
+
+            key_down.borrow_mut().pasting = true;
+
+            let state = Rc::clone(&key_down);
+            paste_area.clipboard().read_text_async(None::<&Cancellable>, move |result| {
+                let text = result.ok().flatten().map(|text| text.to_string());
+                state.borrow_mut().finish_paste(text.filter(|text| !text.is_empty()));
+            });
+
+        }
+
         key_down.borrow_mut().handle_key(keysym, keycode, true);
         Propagation::Stop
+
     });
 
     let key_up = Rc::clone(&state);

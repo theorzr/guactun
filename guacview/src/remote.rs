@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
-use guactun::protocol::{Instruction, ParseError, StreamEvent, Streams};
+use guactun::protocol::{Instruction, ParseError, StreamEvent, StreamKind, Streams};
 use guactun::client::{ConnectParams, Connection, Session, TunnelWriter};
 use tokio::io::AsyncWriteExt;
 use tokio::fs::File;
@@ -128,6 +128,71 @@ pub enum Outgoing {
     Instruction(Instruction<'static>),
     /// The value of a parameter the server asked for.
     Argument { name: String, value: String },
+    /// Text for the clipboard of the remote desktop.
+    Clipboard(String),
+}
+
+/// The most text of a clipboard that is sent or received, which is what guacd keeps.
+const MAX_CLIPBOARD: usize = 256 * 1024;
+
+/// How many bytes of text one `blob` of the clipboard carries, small enough for the base64 of
+/// it to fit an instruction.
+const CLIPBOARD_CHUNK: usize = 3072;
+
+/// Write the text of a clipboard as the base64 data of the `blob`s that carry it.
+fn encode_clipboard(text: &str) -> Vec<String> {
+    text.as_bytes().chunks(CLIPBOARD_CHUNK).map(|chunk| STANDARD.encode(chunk)).collect()
+}
+
+/// The text of the clipboard of the remote desktop, collected as it is received.
+#[derive(Default)]
+struct Incoming {
+    /// The stream being collected, when it carries text.
+    stream: Option<u32>,
+    text: Vec<u8>,
+    /// Whether what was received is more than [`MAX_CLIPBOARD`], and is dropped.
+    overflowed: bool,
+}
+
+impl Incoming {
+
+    /// Follow what happens on the streams, and return the text of a clipboard once it is
+    /// complete. An empty one, which the server sends when the connection opens, is not text
+    /// worth replacing the clipboard of the user with.
+    fn follow(&mut self, event: StreamEvent<'_>) -> Option<String> {
+
+        match event {
+
+            StreamEvent::Open { stream, kind: StreamKind::Clipboard, mimetype, .. } => {
+                self.text.clear();
+                self.overflowed = false;
+                self.stream = mimetype.starts_with("text/").then_some(stream);
+                None
+            }
+
+            StreamEvent::Data { stream, bytes, .. } if self.stream == Some(stream) => {
+                if self.text.len() + bytes.len() > MAX_CLIPBOARD {
+                    self.overflowed = true;
+                } else {
+                    self.text.extend_from_slice(bytes);
+                }
+                None
+            }
+
+            StreamEvent::End { stream, .. } if self.stream == Some(stream) => {
+                self.stream = None;
+                if self.overflowed || self.text.is_empty() {
+                    return None;
+                }
+                std::str::from_utf8(&self.text).ok().map(str::to_owned)
+            }
+
+            _ => None,
+
+        }
+
+    }
+
 }
 
 /// What a connection is opened with.
@@ -146,7 +211,6 @@ pub struct Remote<'a> {
 /// The streams the server opens, saved to files of a directory, one per stream.
 struct Capture {
     dir: PathBuf,
-    streams: Streams,
     /// The files being written, with how many bytes they hold, by stream.
     files: BTreeMap<u32, (File, u64)>,
 }
@@ -156,23 +220,11 @@ impl Capture {
     /// Create the directory the streams are saved in.
     async fn new(dir: &Path) -> Result<Self> {
         tokio::fs::create_dir_all(dir).await?;
-        Ok(Self { dir: dir.to_owned(), streams: Streams::new(), files: BTreeMap::new() })
+        Ok(Self { dir: dir.to_owned(), files: BTreeMap::new() })
     }
 
-    /// Follow an instruction of the server, saving what a stream carries and acknowledging it,
-    /// which the server waits for before it sends more.
-    async fn handle(&mut self, instruction: Instruction<'_>, writer: &TunnelWriter) -> Result<()> {
-
-        let Self { dir, streams, files } = self;
-
-        let event = match streams.handle(instruction) {
-            Ok(Some(event)) => event,
-            Ok(None) => return Ok(()),
-            Err(err) => {
-                eprintln!("A stream was skipped: {err}");
-                return Ok(());
-            }
-        };
+    /// Save what happens on a stream.
+    async fn handle(&mut self, event: StreamEvent<'_>) -> Result<()> {
 
         match event {
 
@@ -180,27 +232,22 @@ impl Capture {
 
                 let label = if name.is_empty() { "unnamed" } else { name };
                 let label: String = label.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-                let path = dir.join(format!("{stream}-{kind:?}-{label}").to_lowercase());
+                let path = self.dir.join(format!("{stream}-{kind:?}-{label}").to_lowercase());
 
                 eprintln!("Stream {stream}: {kind:?} {name:?} ({mimetype}) saved to {}", path.display());
-                files.insert(stream, (File::create(path).await?, 0));
-                writer.send(&Instruction::Ack { stream, message: "OK", code: 0 }).await?;
+                self.files.insert(stream, (File::create(path).await?, 0));
 
             }
 
             StreamEvent::Data { stream, bytes, .. } => {
-
-                if let Some((file, size)) = files.get_mut(&stream) {
+                if let Some((file, size)) = self.files.get_mut(&stream) {
                     file.write_all(bytes).await?;
                     *size += bytes.len() as u64;
                 }
-
-                writer.send(&Instruction::Ack { stream, message: "OK", code: 0 }).await?;
-
             }
 
             StreamEvent::End { stream, .. } => {
-                if let Some((mut file, size)) = files.remove(&stream) {
+                if let Some((mut file, size)) = self.files.remove(&stream) {
                     file.flush().await?;
                     eprintln!("Stream {stream} ended after {size} bytes");
                 }
@@ -211,6 +258,17 @@ impl Capture {
         Ok(())
 
     }
+
+}
+
+/// Acknowledge what a stream carried, which the server waits for before it sends more.
+async fn acknowledge(event: StreamEvent<'_>, writer: &TunnelWriter) -> Result<()> {
+
+    let (StreamEvent::Open { stream, .. } | StreamEvent::Data { stream, .. }) = event else {
+        return Ok(());
+    };
+
+    writer.send(&Instruction::Ack { stream, message: "OK", code: 0 }).await
 
 }
 
@@ -241,6 +299,25 @@ pub async fn run(
         while let Some(outgoing) = input.recv().await {
 
             let sent = match outgoing {
+                Outgoing::Clipboard(text) => {
+
+                    if text.len() > MAX_CLIPBOARD {
+                        eprintln!("The clipboard is too large to send");
+                        continue;
+                    }
+
+                    // The text is sent as a stream of its own.
+                    let stream = next_stream;
+                    next_stream += 1;
+
+                    let encoded = encode_clipboard(&text);
+                    let mut instructions = Vec::with_capacity(encoded.len() + 2);
+                    instructions.push(Instruction::Clipboard { stream, mimetype: "text/plain" });
+                    instructions.extend(encoded.iter().map(|data| Instruction::Blob { stream, data }));
+                    instructions.push(Instruction::End { stream });
+                    input_writer.send_all(&instructions).await
+
+                }
                 Outgoing::Instruction(instruction) => input_writer.send(&instruction).await,
                 Outgoing::Argument { name, value } => {
 
@@ -269,6 +346,9 @@ pub async fn run(
     let mut result = Ok(());
     let mut reported = (Instant::now(), 0);
     let mut stats = remote.debug.then(|| Stats::new(0));
+
+    let mut streams = Streams::new();
+    let mut incoming = Incoming::default();
 
     let mut capture = match remote.streams {
         Some(dir) => Some(Capture::new(dir).await?),
@@ -316,8 +396,33 @@ pub async fn run(
             }
         }
 
-        if let Some(capture) = &mut capture {
-            capture.handle(instruction, &writer).await?;
+        let event = match streams.handle(instruction) {
+            Ok(event) => event,
+            Err(err) => {
+                eprintln!("A stream was skipped: {err}");
+                None
+            }
+        };
+
+        if let Some(event) = event {
+
+            if let Some(text) = incoming.follow(event) {
+                picture.lock().unwrap().clipboard = Some(text);
+                wake();
+            }
+
+            // Everything is saved when asked for, and acknowledged; otherwise only the
+            // clipboard is taken.
+            let is_clipboard = matches!(event, StreamEvent::Open { kind: StreamKind::Clipboard, .. })
+                || incoming.stream.is_some();
+
+            if let Some(capture) = &mut capture {
+                capture.handle(event).await?;
+                acknowledge(event, &writer).await?;
+            } else if is_clipboard {
+                acknowledge(event, &writer).await?;
+            }
+
         }
 
         // The server asks for what it needs to go on, such as the login of a terminal.
@@ -431,5 +536,82 @@ fn report_unsupported(display: &Display, told: &mut u64) {
 
     let counts: Vec<String> = unsupported.iter().map(|(opcode, count)| format!("{opcode} ×{count}")).collect();
     eprintln!("Not drawn: {}", counts.join(", "));
+
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    fn open(stream: u32, mimetype: &str) -> StreamEvent<'_> {
+        StreamEvent::Open { stream, kind: StreamKind::Clipboard, mimetype, name: "" }
+    }
+
+    fn data(stream: u32, bytes: &[u8]) -> StreamEvent<'_> {
+        StreamEvent::Data { stream, kind: StreamKind::Clipboard, bytes }
+    }
+
+    fn end(stream: u32) -> StreamEvent<'static> {
+        StreamEvent::End { stream, kind: StreamKind::Clipboard }
+    }
+
+    #[test]
+    fn collects_the_text_of_a_clipboard() {
+
+        let mut incoming = Incoming::default();
+
+        assert_eq!(incoming.follow(open(3, "text/plain")), None);
+        assert_eq!(incoming.follow(data(3, b"hel")), None);
+        assert_eq!(incoming.follow(data(3, "lo é".as_bytes())), None);
+        assert_eq!(incoming.follow(end(3)).as_deref(), Some("hello é"));
+
+        // The next one starts over.
+        incoming.follow(open(5, "text/plain"));
+        incoming.follow(data(5, b"again"));
+        assert_eq!(incoming.follow(end(5)).as_deref(), Some("again"));
+
+    }
+
+    #[test]
+    fn ignores_what_is_not_worth_taking() {
+
+        let mut incoming = Incoming::default();
+
+        // An empty clipboard, such as the one sent when the connection opens.
+        incoming.follow(open(1, "text/plain"));
+        assert_eq!(incoming.follow(end(1)), None);
+
+        // An image.
+        incoming.follow(open(2, "image/png"));
+        incoming.follow(data(2, b"png"));
+        assert_eq!(incoming.follow(end(2)), None);
+
+        // Too much text.
+        incoming.follow(open(3, "text/plain"));
+        incoming.follow(data(3, &vec![b'a'; MAX_CLIPBOARD]));
+        incoming.follow(data(3, b"b"));
+        assert_eq!(incoming.follow(end(3)), None);
+
+    }
+
+    #[test]
+    fn splits_the_text_to_send() {
+
+        let text = "é".repeat(5000);
+        let chunks = encode_clipboard(&text);
+
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 4096));
+
+        let mut bytes = Vec::new();
+        for chunk in &chunks {
+            bytes.extend(STANDARD.decode(chunk).unwrap());
+        }
+
+        assert_eq!(String::from_utf8(bytes).unwrap(), text);
+
+    }
 
 }

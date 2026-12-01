@@ -22,6 +22,8 @@ pub struct Picture {
     pub revision: u64,
     /// The parameters the server asked for, one list for each request, not yet asked for.
     pub prompts: Vec<Vec<String>>,
+    /// The text the remote desktop copied, not yet put on the clipboard of the user.
+    pub clipboard: Option<String>,
 }
 
 /// The image of the pointer, premultiplied RGBA.
