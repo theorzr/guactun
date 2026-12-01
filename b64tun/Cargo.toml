@@ -1,0 +1,14 @@
+[package]
+name = "b64tun"
+description = "Tunnel IP traffic over a text channel: TUN device on one side, plain sockets on the other"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+libc.workspace = true
+smoltcp = { workspace = true, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
