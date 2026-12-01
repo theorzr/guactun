@@ -40,21 +40,14 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How many surfaces are kept to draw the picture on, which is more than GTK holds at once.
 const MAX_SURFACES: usize = 4;
 
-/// The parts of the window that what the server sends is shown in, for a thread other than
-/// the one of the window to hand over to it.
-#[derive(Clone)]
-struct Ui {
-    area: SendWeakRef<DrawingArea>,
-    /// Where the answers to the dialogs are sent.
-    input: UnboundedSender<Outgoing>,
-}
-
 /// What a thread other than the one of the window uses to have the window follow the
 /// picture, or close.
 pub struct Waker {
     window: SendWeakRef<ApplicationWindow>,
+    area: SendWeakRef<DrawingArea>,
     picture: Arc<Mutex<Picture>>,
-    ui: Ui,
+    /// Where the answers to the dialogs are sent.
+    input: UnboundedSender<Outgoing>,
     /// Set while a refresh is waiting for the window, so that a busy server does not queue
     /// one per frame.
     pending: Arc<AtomicBool>,
@@ -70,14 +63,15 @@ impl Waker {
         }
 
         let window = self.window.clone();
+        let area = self.area.clone();
         let picture = Arc::clone(&self.picture);
+        let input = self.input.clone();
         let pending = Arc::clone(&self.pending);
-        let ui = self.ui.clone();
 
         glib::idle_add_once(move || {
             pending.store(false, Ordering::SeqCst);
-            if let Some(window) = window.upgrade() {
-                refresh(&window, &picture, &ui);
+            if let (Some(window), Some(area)) = (window.upgrade(), area.upgrade()) {
+                refresh(&window, &area, &picture, &input);
             }
         });
 
@@ -206,6 +200,22 @@ impl State {
         self.pointer = Some((((x - fit.left) / fit.scale) as i32, ((y - fit.top) / fit.scale) as i32));
     }
 
+    /// Note that a button went down or up with the pointer at a place of the window, and
+    /// tell the server.
+    fn click(&mut self, bit: u8, down: bool, x: f64, y: f64) {
+
+        self.point_at(x, y);
+
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+
+        self.send_pointer(0);
+
+    }
+
     fn send_pointer(&self, extra_buttons: u8) {
         if let Some((x, y)) = self.pointer {
             self.send(Instruction::Mouse { x, y, buttons: self.buttons | extra_buttons });
@@ -294,6 +304,35 @@ impl State {
 
     }
 
+    /// Write the scratch pixels to a surface of the given size that GTK is done with, and
+    /// give its index in `surfaces`.
+    ///
+    /// GTK keeps a reference to the surface it was last given until it has rendered it, and
+    /// pixels cannot be written to a surface that is shared: a surface that has been let go
+    /// of is reused, and another is made only when there is none.
+    fn free_surface(&mut self, width: i32, height: i32, columns: usize) -> Option<usize> {
+
+        self.surfaces.retain(|surface| (surface.width(), surface.height()) == (width, height));
+
+        for (index, surface) in self.surfaces.iter_mut().enumerate() {
+            if let Ok(mut data) = surface.data() {
+                write_pixels(&mut data, &self.scratch, columns);
+                return Some(index);
+            }
+        }
+
+        let mut surface = ImageSurface::create(Format::Rgb24, width, height).ok()?;
+        write_pixels(&mut surface.data().ok()?, &self.scratch, columns);
+
+        if self.surfaces.len() >= MAX_SURFACES {
+            self.surfaces.remove(0);
+        }
+
+        self.surfaces.push(surface);
+        Some(self.surfaces.len() - 1)
+
+    }
+
     fn draw_picture(&mut self, context: &gtk4::cairo::Context, width: i32, height: i32) {
 
         context.set_source_rgb(0.0, 0.0, 0.0);
@@ -318,36 +357,7 @@ impl State {
 
         drop(picture);
 
-        // GTK keeps a reference to the surface it was last given until it has rendered it, and
-        // pixels cannot be written to a surface that is shared: the picture is drawn on one it
-        // has let go of, and another is made only when there is none.
-        self.surfaces.retain(|surface| (surface.width(), surface.height()) == (sw, sh));
-
-        let mut free = None;
-        for (index, surface) in self.surfaces.iter_mut().enumerate() {
-            if let Ok(mut data) = surface.data() {
-                write_pixels(&mut data, &self.scratch, wide);
-                free = Some(index);
-                break;
-            }
-        }
-
-        let index = match free {
-            Some(index) => index,
-            None => {
-                let Ok(mut surface) = ImageSurface::create(Format::Rgb24, sw, sh) else { return };
-                let Ok(mut data) = surface.data() else { return };
-                write_pixels(&mut data, &self.scratch, wide);
-                drop(data);
-
-                if self.surfaces.len() >= MAX_SURFACES {
-                    self.surfaces.remove(0);
-                }
-
-                self.surfaces.push(surface);
-                self.surfaces.len() - 1
-            }
-        };
+        let Some(index) = self.free_surface(sw, sh, wide) else { return };
 
         self.fit = Fit::new((width, height), (wide, high));
 
@@ -382,7 +392,12 @@ fn write_pixels(data: &mut [u8], pixels: &[u32], width: usize) {
 
 /// Show what the server sent that the window has not shown yet: the title, the pointer, and
 /// the questions to ask the user.
-fn refresh(window: &ApplicationWindow, picture: &Mutex<Picture>, ui: &Ui) {
+fn refresh(
+    window: &ApplicationWindow,
+    area: &DrawingArea,
+    picture: &Mutex<Picture>,
+    input: &UnboundedSender<Outgoing>,
+) {
 
     let mut picture = picture.lock().unwrap();
 
@@ -403,13 +418,11 @@ fn refresh(window: &ApplicationWindow, picture: &Mutex<Picture>, ui: &Ui) {
         window.clipboard().set_text(&text);
     }
 
-    if let Some(area) = ui.area.upgrade() {
-        area.set_cursor_from_name(has_sprite.then_some("none"));
-        area.queue_draw();
-    }
+    area.set_cursor_from_name(has_sprite.then_some("none"));
+    area.queue_draw();
 
     for names in prompts {
-        ask(window, names, ui.input.clone());
+        ask(window, names, input.clone());
     }
 
 }
@@ -557,12 +570,35 @@ pub fn open(
         drawn.borrow_mut().draw(context, width, height);
     });
 
-    let resized = Rc::clone(&state);
+    watch_size(&area, &state);
+    connect_mouse(&area, &state);
+    connect_keyboard(&window, &area, &state);
+
+    window.present();
+    area.grab_focus();
+
+    let waker = Waker {
+        window: window.downgrade().into(),
+        area: area.downgrade().into(),
+        picture,
+        input: state.borrow().input.clone(),
+        pending: Arc::new(AtomicBool::new(false)),
+    };
+
+    start(waker);
+
+}
+
+/// Ask the server for the size the area keeps, once it has kept it for a while.
+fn watch_size(area: &DrawingArea, state: &Rc<RefCell<State>>) {
+
+    let state = Rc::clone(state);
+
     area.connect_resize(move |_, width, height| {
 
         let wanted = (width as u32, height as u32);
         let generation = {
-            let mut state = resized.borrow_mut();
+            let mut state = state.borrow_mut();
             state.resizes += 1;
             state.resizes
         };
@@ -571,10 +607,9 @@ pub fn open(
             return;
         }
 
-        // The server is asked for the size the window kept.
-        let resized = Rc::clone(&resized);
+        let state = Rc::clone(&state);
         glib::timeout_add_local_once(RESIZE_DELAY, move || {
-            let mut state = resized.borrow_mut();
+            let mut state = state.borrow_mut();
             if state.resizes == generation && state.remote_size != wanted {
                 state.remote_size = wanted;
                 eprintln!("Asking the server for {}x{}", wanted.0, wanted.1);
@@ -584,11 +619,14 @@ pub fn open(
 
     });
 
-    // --- Mouse --- //
+}
+
+/// Send the motion, the buttons and the wheel of the mouse over the area to the server.
+fn connect_mouse(area: &DrawingArea, state: &Rc<RefCell<State>>) {
 
     let motion = EventControllerMotion::new();
 
-    let moved = Rc::clone(&state);
+    let moved = Rc::clone(state);
     let moved_area = area.clone();
     motion.connect_motion(move |_, x, y| {
         let mut state = moved.borrow_mut();
@@ -597,35 +635,31 @@ pub fn open(
         moved_area.queue_draw();
     });
 
-    let left = Rc::clone(&state);
+    let left = Rc::clone(state);
     motion.connect_leave(move |_| left.borrow_mut().pointer = None);
     area.add_controller(motion);
 
     let clicks = GestureClick::builder().button(0).build();
 
-    let pressed = Rc::clone(&state);
+    let pressed = Rc::clone(state);
     clicks.connect_pressed(move |gesture, _, x, y| {
-        let Some(bit) = button_bit(gesture.current_button()) else { return };
-        let mut state = pressed.borrow_mut();
-        state.point_at(x, y);
-        state.buttons |= bit;
-        state.send_pointer(0);
+        if let Some(bit) = button_bit(gesture.current_button()) {
+            pressed.borrow_mut().click(bit, true, x, y);
+        }
     });
 
-    let released = Rc::clone(&state);
+    let released = Rc::clone(state);
     clicks.connect_released(move |gesture, _, x, y| {
-        let Some(bit) = button_bit(gesture.current_button()) else { return };
-        let mut state = released.borrow_mut();
-        state.point_at(x, y);
-        state.buttons &= !bit;
-        state.send_pointer(0);
+        if let Some(bit) = button_bit(gesture.current_button()) {
+            released.borrow_mut().click(bit, false, x, y);
+        }
     });
 
     area.add_controller(clicks);
 
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
 
-    let scrolled = Rc::clone(&state);
+    let scrolled = Rc::clone(state);
     scroll.connect_scroll(move |_, _, dy| {
         scrolled.borrow_mut().handle_wheel(dy);
         Propagation::Stop
@@ -633,13 +667,17 @@ pub fn open(
 
     area.add_controller(scroll);
 
-    // --- Keyboard --- //
+}
+
+/// Send the keys pressed in the window to the server, and release them when it loses the
+/// focus.
+fn connect_keyboard(window: &ApplicationWindow, area: &DrawingArea, state: &Rc<RefCell<State>>) {
 
     // The keys are taken before the window can use them as shortcuts.
     let keys = EventControllerKey::new();
     keys.set_propagation_phase(PropagationPhase::Capture);
 
-    let key_down = Rc::clone(&state);
+    let key_down = Rc::clone(state);
     let paste_area = area.clone();
     keys.connect_key_pressed(move |_, key, keycode, modifiers| {
 
@@ -665,7 +703,7 @@ pub fn open(
 
     });
 
-    let key_up = Rc::clone(&state);
+    let key_up = Rc::clone(state);
     keys.connect_key_released(move |_, key, keycode, _| {
         if let Some(keysym) = keysym_of(key) {
             key_up.borrow_mut().handle_key(keysym, keycode, false);
@@ -674,29 +712,12 @@ pub fn open(
 
     window.add_controller(keys);
 
-    let focus = Rc::clone(&state);
+    let focus = Rc::clone(state);
     window.connect_is_active_notify(move |window| {
         if !window.is_active() {
             focus.borrow_mut().release_all();
         }
     });
-
-    window.present();
-    area.grab_focus();
-
-    let ui = Ui {
-        area: area.downgrade().into(),
-        input: state.borrow().input.clone(),
-    };
-
-    let waker = Waker {
-        window: window.downgrade().into(),
-        picture,
-        ui,
-        pending: Arc::new(AtomicBool::new(false)),
-    };
-
-    start(waker);
 
 }
 
