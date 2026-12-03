@@ -129,7 +129,10 @@ impl ExpectedField {
 
 }
 
-/// Decode a form-encoded component: `%XX` is a byte, and `+` a space.
+/// Decode a percent-encoded component: `%XX` is a byte. A provider's redirect URL is not a
+/// submitted form, so unlike a query string, a literal `+` stays as it is, rather than
+/// becoming a space: a provider that does not bother encoding the `+` of a base64 token would
+/// otherwise have it corrupted.
 fn decode(text: &str) -> String {
 
     /// The value of a hexadecimal digit.
@@ -143,7 +146,6 @@ fn decode(text: &str) -> String {
 
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => out.push(b' '),
             b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
                 (Some(high), Some(low)) => {
                     out.push(high << 4 | low);
