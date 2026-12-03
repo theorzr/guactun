@@ -10,12 +10,12 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
 
-use gtk4::gio::{ApplicationFlags, Cancellable};
+use gtk4::gio::{ApplicationFlags, Cancellable, Menu, SimpleAction};
 use gtk4::glib::{self, Propagation, SendWeakRef};
 use gtk4::cairo::{Filter, Format, ImageSurface};
 use gtk4::gdk::{Key, ModifierType};
-use gtk4::{ApplicationWindow, Box as Container, Button, DrawingArea, Entry, Label};
-use gtk4::{Orientation, PasswordEntry, Window};
+use gtk4::{ApplicationWindow, Box as Container, Button, DrawingArea, Entry, HeaderBar, Label};
+use gtk4::{MenuButton, Orientation, PasswordEntry, Window};
 use gtk4::{EventControllerKey, EventControllerMotion, EventControllerScroll};
 use gtk4::{EventControllerScrollFlags, GestureClick, PropagationPhase};
 use gtk4::prelude::*;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::remote::Outgoing;
 use crate::picture::Picture;
 use crate::keys::keysym_of;
+use crate::tunnel::Bridge;
 
 
 /// How long the window must keep its size before the server is asked for the same.
@@ -40,6 +41,9 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How many surfaces are kept to draw the picture on, which is more than GTK holds at once.
 const MAX_SURFACES: usize = 4;
 
+/// How dark the picture is painted while the window is locked, out of 1.0.
+const LOCKED_DIMMING: f64 = 0.4;
+
 /// What a thread other than the one of the window uses to have the window follow the
 /// picture, or close.
 pub struct Waker {
@@ -51,6 +55,8 @@ pub struct Waker {
     /// Set while a refresh is waiting for the window, so that a busy server does not queue
     /// one per frame.
     pending: Arc<AtomicBool>,
+    /// Whether tunnel mode is on, and where its tunnel wants the remote clipboard delivered.
+    bridge: Arc<Bridge>,
 }
 
 impl Waker {
@@ -67,11 +73,12 @@ impl Waker {
         let picture = Arc::clone(&self.picture);
         let input = self.input.clone();
         let pending = Arc::clone(&self.pending);
+        let bridge = Arc::clone(&self.bridge);
 
         glib::idle_add_once(move || {
             pending.store(false, Ordering::SeqCst);
             if let (Some(window), Some(area)) = (window.upgrade(), area.upgrade()) {
-                refresh(&window, &area, &picture, &input);
+                refresh(&window, &area, &picture, &input, &bridge);
             }
         });
 
@@ -186,12 +193,19 @@ struct State {
     surfaces: Vec<ImageSurface>,
     /// What the drawing is measured with, when asked for.
     draw_stats: Option<DrawStats>,
+    /// Whether tunnel mode is on, which locks the mouse and the keyboard out.
+    bridge: Arc<Bridge>,
 }
 
 impl State {
 
     fn send(&self, instruction: Instruction<'static>) {
         let _ = self.input.send(Outgoing::Instruction(instruction));
+    }
+
+    /// Whether the window is locked, because tunnel mode is on.
+    fn locked(&self) -> bool {
+        self.bridge.is_active()
     }
 
     /// Move the pointer to a place of the window, which is a place of the remote display.
@@ -292,11 +306,18 @@ impl State {
 
     }
 
-    /// Draw the picture, and the pointer, onto the context of the window, centered in it.
+    /// Draw the picture, and the pointer, onto the context of the window, centered in it. The
+    /// picture is dimmed while the window is locked, so that it is seen to still be live, only
+    /// not interactive.
     fn draw(&mut self, context: &gtk4::cairo::Context, width: i32, height: i32) {
 
         let started = Instant::now();
         self.draw_picture(context, width, height);
+
+        if self.locked() {
+            context.set_source_rgba(0.0, 0.0, 0.0, LOCKED_DIMMING);
+            let _ = context.paint();
+        }
 
         if let Some(stats) = &mut self.draw_stats {
             stats.add(started.elapsed());
@@ -397,6 +418,7 @@ fn refresh(
     area: &DrawingArea,
     picture: &Mutex<Picture>,
     input: &UnboundedSender<Outgoing>,
+    bridge: &Bridge,
 ) {
 
     let mut picture = picture.lock().unwrap();
@@ -414,7 +436,7 @@ fn refresh(
 
     window.set_title(Some(&title));
 
-    if let Some(text) = clipboard {
+    if let Some(text) = clipboard.and_then(|text| bridge.deliver(text)) {
         window.clipboard().set_text(&text);
     }
 
@@ -527,16 +549,25 @@ pub fn open(
     input: UnboundedSender<Outgoing>,
     remote_size: (u32, u32),
     debug: bool,
+    tun_name: String,
     start: impl FnOnce(Waker),
 ) {
 
     let (width, height) = remote_size;
+    let bridge = Arc::new(Bridge::new());
 
     let area = DrawingArea::builder()
         .hexpand(true)
         .vexpand(true)
         .focusable(true)
         .build();
+
+    let header = HeaderBar::new();
+    let menu_button = MenuButton::builder().icon_name("open-menu-symbolic").build();
+    let menu = Menu::new();
+    menu.append(Some("Tunnel mode"), Some("win.tunnel-mode"));
+    menu_button.set_menu_model(Some(&menu));
+    header.pack_end(&menu_button);
 
     let window = ApplicationWindow::builder()
         .application(application)
@@ -545,6 +576,8 @@ pub fn open(
         .default_height(height as i32)
         .child(&area)
         .build();
+
+    window.set_titlebar(Some(&header));
 
     let state = State {
         picture: Arc::clone(&picture),
@@ -561,6 +594,7 @@ pub fn open(
         scratch: Vec::new(),
         surfaces: Vec::new(),
         draw_stats: debug.then(DrawStats::new),
+        bridge: Arc::clone(&bridge),
     };
 
     let state = Rc::new(RefCell::new(state));
@@ -574,6 +608,26 @@ pub fn open(
     connect_mouse(&area, &state);
     connect_keyboard(&window, &area, &state);
 
+    let tunnel_mode = SimpleAction::new_stateful("tunnel-mode", None, &false.to_variant());
+    let tunnel_bridge = Arc::clone(&bridge);
+    let tunnel_input = state.borrow().input.clone();
+    let tunnel_area = area.clone();
+    tunnel_mode.connect_activate(move |action, _| {
+
+        let was_on = action.state().and_then(|state| state.get::<bool>()).unwrap_or(false);
+        action.set_state(&(!was_on).to_variant());
+
+        if was_on {
+            tunnel_bridge.stop();
+        } else {
+            tunnel_bridge.start(tun_name.clone(), tunnel_input.clone(), debug);
+        }
+
+        tunnel_area.queue_draw();
+
+    });
+    window.add_action(&tunnel_mode);
+
     window.present();
     area.grab_focus();
 
@@ -583,6 +637,7 @@ pub fn open(
         picture,
         input: state.borrow().input.clone(),
         pending: Arc::new(AtomicBool::new(false)),
+        bridge,
     };
 
     start(waker);
@@ -630,6 +685,9 @@ fn connect_mouse(area: &DrawingArea, state: &Rc<RefCell<State>>) {
     let moved_area = area.clone();
     motion.connect_motion(move |_, x, y| {
         let mut state = moved.borrow_mut();
+        if state.locked() {
+            return;
+        }
         state.point_at(x, y);
         state.send_pointer(0);
         moved_area.queue_draw();
@@ -643,15 +701,23 @@ fn connect_mouse(area: &DrawingArea, state: &Rc<RefCell<State>>) {
 
     let pressed = Rc::clone(state);
     clicks.connect_pressed(move |gesture, _, x, y| {
+        let mut state = pressed.borrow_mut();
+        if state.locked() {
+            return;
+        }
         if let Some(bit) = button_bit(gesture.current_button()) {
-            pressed.borrow_mut().click(bit, true, x, y);
+            state.click(bit, true, x, y);
         }
     });
 
     let released = Rc::clone(state);
     clicks.connect_released(move |gesture, _, x, y| {
+        let mut state = released.borrow_mut();
+        if state.locked() {
+            return;
+        }
         if let Some(bit) = button_bit(gesture.current_button()) {
-            released.borrow_mut().click(bit, false, x, y);
+            state.click(bit, false, x, y);
         }
     });
 
@@ -661,7 +727,10 @@ fn connect_mouse(area: &DrawingArea, state: &Rc<RefCell<State>>) {
 
     let scrolled = Rc::clone(state);
     scroll.connect_scroll(move |_, _, dy| {
-        scrolled.borrow_mut().handle_wheel(dy);
+        let mut state = scrolled.borrow_mut();
+        if !state.locked() {
+            state.handle_wheel(dy);
+        }
         Propagation::Stop
     });
 
@@ -680,6 +749,10 @@ fn connect_keyboard(window: &ApplicationWindow, area: &DrawingArea, state: &Rc<R
     let key_down = Rc::clone(state);
     let paste_area = area.clone();
     keys.connect_key_pressed(move |_, key, keycode, modifiers| {
+
+        if key_down.borrow().locked() {
+            return Propagation::Proceed;
+        }
 
         let Some(keysym) = keysym_of(key) else { return Propagation::Proceed };
         let is_paste = modifiers.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::v | Key::V);
@@ -705,8 +778,12 @@ fn connect_keyboard(window: &ApplicationWindow, area: &DrawingArea, state: &Rc<R
 
     let key_up = Rc::clone(state);
     keys.connect_key_released(move |_, key, keycode, _| {
+        let mut state = key_up.borrow_mut();
+        if state.locked() {
+            return;
+        }
         if let Some(keysym) = keysym_of(key) {
-            key_up.borrow_mut().handle_key(keysym, keycode, false);
+            state.handle_key(keysym, keycode, false);
         }
     });
 

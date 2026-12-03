@@ -29,6 +29,7 @@ mod login;
 mod picker;
 mod picture;
 mod remote;
+mod tunnel;
 mod window;
 
 /// The command line.
@@ -65,6 +66,9 @@ struct Options {
     /// Tell on the terminal which instructions of the server are not drawn
     #[arg(long)]
     debug: bool,
+    /// The TUN device tunnel mode opens, which must already exist
+    #[arg(long, value_name = "NAME", default_value = "tun0")]
+    tun: String,
     /// How long a screenshot waits, in seconds
     #[arg(long, value_name = "SECONDS", default_value_t = 8)]
     wait: u64,
@@ -159,6 +163,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let size = options.size;
     let debug = options.debug;
     let streams = options.streams;
+    let tun_name = options.tun;
 
     // A connection asked for is found before any window opens, to fail on the terminal.
     let mut selected = None;
@@ -178,7 +183,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         if let Some(index) = selected {
             let connection = entries[index].connection.clone();
-            open_connection(application, runtime, session, connection, size, debug, streams);
+            open_connection(application, runtime, session, connection, size, debug, streams, tun_name);
             return;
         }
 
@@ -188,7 +193,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         picker::open(application, &trees, size, move |connection, size| {
             let Some((runtime, session)) = opening.borrow_mut().take() else { return };
-            open_connection(&application_again, runtime, session, connection.clone(), size, debug, streams.clone());
+            let tun_name = tun_name.clone();
+            open_connection(&application_again, runtime, session, connection.clone(), size, debug, streams.clone(), tun_name);
         });
 
     })
@@ -265,13 +271,14 @@ fn open_connection(
     size: (u32, u32),
     debug: bool,
     streams: Option<PathBuf>,
+    tun_name: String,
 ) {
 
     let picture = Arc::new(Mutex::new(Picture::default()));
     let (input_sender, input_receiver) = mpsc::unbounded_channel();
     let remote_picture = Arc::clone(&picture);
 
-    window::open(application, picture, input_sender, size, debug, move |waker| {
+    window::open(application, picture, input_sender, size, debug, tun_name, move |waker| {
         std::thread::spawn(move || {
 
             let remote = Remote {

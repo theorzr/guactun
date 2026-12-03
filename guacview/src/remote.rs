@@ -291,6 +291,7 @@ pub async fn run(
 
     // What the user does goes to the server on a task of its own, so that it is not held
     // up by what the server is sending.
+    let debug = remote.debug;
     let input_writer = writer.clone();
     let forwarding = tokio::spawn(async move {
 
@@ -304,6 +305,10 @@ pub async fn run(
                     if text.len() > MAX_CLIPBOARD {
                         eprintln!("The clipboard is too large to send");
                         continue;
+                    }
+
+                    if debug {
+                        println!("Clipboard: sending {} bytes to the server: {text:?}", text.len());
                     }
 
                     // The text is sent as a stream of its own.
@@ -407,8 +412,14 @@ pub async fn run(
         if let Some(event) = event {
 
             if let Some(text) = incoming.follow(event) {
+
+                if remote.debug {
+                    println!("Clipboard: received {} bytes from the server: {text:?}", text.len());
+                }
+
                 picture.lock().unwrap().clipboard = Some(text);
                 wake();
+
             }
 
             // Everything is saved when asked for, and acknowledged; otherwise only the

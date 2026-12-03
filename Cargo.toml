@@ -9,6 +9,8 @@ edition = "2024"
 # The versions of every dependency are set here, the crates saying which features they use.
 [workspace.dependencies]
 guactun = { path = "guactun", version = "0.1.0" }
+b64tun = { path = "b64tun", version = "0.1.0" }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 base64 = "0.23.1"
 clap = { version = "4.5.51", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
@@ -23,6 +25,7 @@ rustls-platform-verifier = "0.7.1"
 serde = "1.0.229"
 serde_json = "1.0.154"
 smoltcp = { version = "0.14.0", default-features = false }
+socket2 = "0.6.5"
 thiserror = "2.0.21"
 tokio = "1.54.1"
 tokio-tungstenite = "0.30.0"

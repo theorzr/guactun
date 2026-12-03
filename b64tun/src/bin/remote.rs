@@ -1,0 +1,427 @@
+//! Remote end of the b64tun tunnel: turns text messages into real sockets.
+//!
+//! Reads messages from the OS clipboard and writes replies to it, both ends meeting through
+//! whatever syncs it with the other side, such as guactun's tunnel mode. The protocol is
+//! described in [`b64tun::message`]. Needs no privileges and no network configuration,
+//! besides `net.ipv4.ping_group_range` including this user, for ICMP echo. Every TCP flow is
+//! driven by a task of its own, so a slow connect or a slow peer on one flow never delays the
+//! others.
+//!
+//! A clipboard change is read right away when `wl-paste --watch` (Wayland) or `clipnotify`
+//! (X11) is there; otherwise the clipboard is read every [`POLL_EVERY`] instead.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arboard::Clipboard;
+use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use b64tun::{FlowId, LineBuffer, Message};
+
+
+/// How often the clipboard is read for new messages, and pending replies are written to it,
+/// without a [`Watch`] to tell of a change right away.
+const POLL_EVERY: Duration = Duration::from_millis(200);
+
+/// How long a TCP connect, or an ICMP echo reply, is waited for.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many bytes of a TCP stream one `Data` message carries.
+const CHUNK: usize = 600;
+
+
+/// What one of a TCP flow's messages asks the task driving its socket to do.
+enum TcpOp {
+    Data(Vec<u8>),
+    HalfClose,
+    Close,
+}
+
+/// A UDP flow: its socket, and the task reading the replies it brings back.
+struct Datagram {
+    socket: Arc<UdpSocket>,
+    reader: JoinHandle<()>,
+}
+
+/// The flows this end is relaying: TCP by a channel to the task driving its socket, UDP by
+/// the socket itself, since sending needs no task of its own.
+#[derive(Default)]
+struct Flows {
+    tcp: Mutex<HashMap<FlowId, UnboundedSender<TcpOp>>>,
+    udp: Mutex<HashMap<FlowId, Datagram>>,
+}
+
+impl Flows {
+
+    /// Ends and forgets the UDP flow, if there is one of that id: a flow closed by the other
+    /// side that is not a TCP one, since that is handled where it is sent to.
+    fn close_udp(&self, flow: FlowId) {
+        if let Some(datagram) = self.udp.lock().unwrap().remove(&flow) {
+            datagram.reader.abort();
+        }
+    }
+
+}
+
+/// The replies waiting for the next write to the clipboard.
+#[derive(Default)]
+struct Outbox(Mutex<Vec<u8>>);
+
+impl Outbox {
+
+    fn emit(&self, message: Message) {
+        message.write_line(&mut self.0.lock().unwrap());
+    }
+
+    /// Takes what is pending, if anything, as text ready for the clipboard.
+    fn take(&self) -> Option<String> {
+        let mut pending = self.0.lock().unwrap();
+        (!pending.is_empty()).then(|| String::from_utf8_lossy(&std::mem::take(&mut *pending)).into_owned())
+    }
+
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+
+    let mut clipboard = Clipboard::new().expect("No clipboard on this desktop");
+    let outbox = Arc::new(Outbox::default());
+    let flows = Arc::new(Flows::default());
+    let mut watch = Watch::start().await;
+    let mut lines = LineBuffer::new();
+
+    // What was last read from the clipboard, and what was last written to it: a reply is not
+    // read back as if it were a message from the other side.
+    let mut seen = None;
+    let mut written = None;
+
+    loop {
+
+        Watch::wait(&mut watch).await;
+
+        if let Ok(text) = clipboard.get_text() {
+            if Some(&text) != seen.as_ref() && Some(&text) != written.as_ref() {
+
+                lines.push(text.as_bytes());
+                while let Some(message) = lines.next_message() {
+                    if let Ok(message) = message {
+                        handle(message, &outbox, &flows);
+                    }
+                }
+
+                seen = Some(text);
+
+            }
+        }
+
+        if let Some(text) = outbox.take() {
+            if clipboard.set_text(text.clone()).is_ok() {
+                written = Some(text);
+            }
+        }
+
+    }
+
+}
+
+/// Acts on one message from the other side.
+fn handle(message: Message<'_>, outbox: &Arc<Outbox>, flows: &Arc<Flows>) {
+    match message {
+
+        Message::Connect { flow, addr, port } => {
+            let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+            flows.tcp.lock().unwrap().insert(flow, ops_tx.clone());
+            tokio::spawn(tcp_flow(flow, addr, port, Arc::clone(outbox), Arc::clone(flows), ops_tx, ops_rx));
+        }
+
+        Message::Data { flow, data } => send_tcp_op(flows, flow, TcpOp::Data(data.to_vec())),
+        Message::HalfClose { flow } => send_tcp_op(flows, flow, TcpOp::HalfClose),
+
+        Message::Close { flow } => {
+            if flows.tcp.lock().unwrap().contains_key(&flow) {
+                send_tcp_op(flows, flow, TcpOp::Close);
+            } else {
+                flows.close_udp(flow);
+            }
+        }
+
+        Message::Udp { flow, addr, port, data } => {
+            let outbox = Arc::clone(outbox);
+            let flows = Arc::clone(flows);
+            let data = data.to_vec();
+            tokio::spawn(async move {
+                let _ = send_udp(&flows, &outbox, flow, addr, port, &data).await;
+            });
+        }
+
+        Message::Icmp { flow, addr, data } => {
+            tokio::spawn(icmp_echo(flow, addr, data.to_vec(), Arc::clone(outbox)));
+        }
+
+        // `Error`, `UdpReply` and `IcmpReply` only ever travel from here to the other side.
+        Message::Error { .. } |
+        Message::UdpReply { .. } |
+        Message::IcmpReply { .. } => {}
+
+    }
+}
+
+/// Sends an operation to the task of a TCP flow, if it is still running.
+fn send_tcp_op(flows: &Flows, flow: FlowId, op: TcpOp) {
+    if let Some(ops) = flows.tcp.lock().unwrap().get(&flow) {
+        let _ = ops.send(op);
+    }
+}
+
+/// Drives one TCP flow: connects, relays what comes from the peer as `Data` messages, and
+/// writes to it what `ops` is told to, until the peer or the other side ends the flow.
+async fn tcp_flow(
+    flow: FlowId,
+    addr: Ipv4Addr,
+    port: u16,
+    outbox: Arc<Outbox>,
+    flows: Arc<Flows>,
+    ops_tx: UnboundedSender<TcpOp>,
+    mut ops: mpsc::UnboundedReceiver<TcpOp>,
+) {
+
+    let connected = timeout(CONNECT_TIMEOUT, TcpStream::connect((addr, port))).await;
+    let stream = match connected {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            flows.tcp.lock().unwrap().remove(&flow);
+            outbox.emit(Message::Error { flow, reason: &err.to_string() });
+            return;
+        }
+        Err(_) => {
+            flows.tcp.lock().unwrap().remove(&flow);
+            outbox.emit(Message::Error { flow, reason: "Timed out" });
+            return;
+        }
+    };
+
+    let (mut reader, mut writer) = stream.into_split();
+
+    // Tells of the peer's bytes as they come, until it closes or fails, and then tells both
+    // the other side and the loop below, which is otherwise waiting for more to write.
+    let reading = tokio::spawn({
+        let outbox = Arc::clone(&outbox);
+        async move {
+
+            let mut buf = [0; CHUNK];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => outbox.emit(Message::Data { flow, data: &buf[..n] }),
+                }
+            }
+
+            outbox.emit(Message::Close { flow });
+            let _ = ops_tx.send(TcpOp::Close);
+
+        }
+    });
+
+    while let Some(op) = ops.recv().await {
+        match op {
+            TcpOp::Data(data) => {
+                if writer.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            TcpOp::HalfClose => {
+                let _ = writer.shutdown().await;
+            }
+            TcpOp::Close => break,
+        }
+    }
+
+    reading.abort();
+    flows.tcp.lock().unwrap().remove(&flow);
+
+}
+
+/// Sends a UDP datagram, opening the flow's socket first if this is its first one, which
+/// also starts the task telling of what it receives.
+async fn send_udp(
+    flows: &Arc<Flows>,
+    outbox: &Arc<Outbox>,
+    flow: FlowId,
+    addr: Ipv4Addr,
+    port: u16,
+    data: &[u8],
+) -> std::io::Result<()> {
+
+    let existing = flows.udp.lock().unwrap().get(&flow).map(|datagram| Arc::clone(&datagram.socket));
+    let socket = match existing {
+        Some(socket) => socket,
+        None => {
+            let socket = Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?);
+            let reader = spawn_udp_reader(flow, Arc::clone(&socket), Arc::clone(outbox));
+            flows.udp.lock().unwrap().insert(flow, Datagram { socket: Arc::clone(&socket), reader });
+            socket
+        }
+    };
+
+    socket.send_to(data, (addr, port)).await?;
+    Ok(())
+
+}
+
+/// Tells of every datagram the UDP socket of a flow receives, until it fails.
+fn spawn_udp_reader(flow: FlowId, socket: Arc<UdpSocket>, outbox: Arc<Outbox>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0; 65535];
+        while let Ok(n) = socket.recv(&mut buf).await {
+            outbox.emit(Message::UdpReply { flow, data: &buf[..n] });
+        }
+    })
+}
+
+/// Sends one ICMP echo request for `addr`, and tells of the reply, if one comes within
+/// [`CONNECT_TIMEOUT`].
+async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<Outbox>) {
+
+    let Ok(socket) = new_icmp_socket() else { return };
+    let request = icmp_echo_request(&payload);
+
+    if socket.send_to(&request, &(addr, 0)).await.is_err() {
+        return;
+    }
+
+    let mut buf = [0; 65535];
+    if let Ok(Ok(n)) = timeout(CONNECT_TIMEOUT, socket.recv(&mut buf)).await {
+        if n > 8 {
+            outbox.emit(Message::IcmpReply { flow, data: &buf[8..n] });
+        }
+    }
+
+}
+
+/// An unprivileged "ping" socket, which needs `net.ipv4.ping_group_range` to include this
+/// user.
+fn new_icmp_socket() -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SocketProtocol::ICMPV4))?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// An ICMP echo request of type 8, code 0, id 0 and sequence 1, carrying `payload`.
+fn icmp_echo_request(payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![8, 0, 0, 0, 0, 0, 0, 1];
+    packet.extend_from_slice(payload);
+
+    let checksum = icmp_checksum(&packet);
+    packet[2..4].copy_from_slice(&checksum.to_be_bytes());
+
+    packet
+}
+
+/// The checksum of an ICMP packet: the ones'-complement sum of its big-endian halfwords, an
+/// odd last byte counted as its high half.
+fn icmp_checksum(data: &[u8]) -> u16 {
+
+    let mut halves = data.chunks_exact(2);
+    let mut total: u32 = halves.by_ref().map(|half| u16::from_be_bytes([half[0], half[1]]) as u32).sum();
+
+    if let [byte] = halves.remainder() {
+        total += (*byte as u32) << 8;
+    }
+
+    while total >> 16 != 0 {
+        total = (total & 0xFFFF) + (total >> 16);
+    }
+
+    !(total as u16)
+
+}
+
+/// What tells this end of a clipboard change right away, instead of only on [`POLL_EVERY`].
+enum Watch {
+    /// Nothing is there to tell of a change: the clipboard is only read on a timer.
+    Polling,
+    /// `wl-paste --watch` is left running (and kept, so it is not reaped early); a line on
+    /// its stdout is one change.
+    Wayland {
+        #[allow(dead_code)]
+        child: Child,
+        lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    },
+    /// `clipnotify` exits once a change happens, and is started again after.
+    Clipnotify,
+}
+
+impl Watch {
+
+    /// Starts watching the clipboard, with whatever of `wl-paste --watch` and `clipnotify`
+    /// is there, falling back to [`Watch::Polling`].
+    async fn start() -> Self {
+
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && has("wl-paste") && has("wl-copy") {
+            if let Some(watch) = Self::start_wayland().await {
+                return watch;
+            }
+        }
+
+        if has("clipnotify") {
+            return Watch::Clipnotify;
+        }
+
+        Watch::Polling
+
+    }
+
+    async fn start_wayland() -> Option<Self> {
+
+        let mut child = Command::new("wl-paste")
+            .args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let stdout = child.stdout.take()?;
+        Some(Watch::Wayland { child, lines: BufReader::new(stdout).lines() })
+
+    }
+
+    /// Waits for the clipboard to change, or for [`POLL_EVERY`] to pass without a way to
+    /// tell. Falls back to polling if the watcher dies.
+    async fn wait(this: &mut Self) {
+        match this {
+
+            Watch::Polling => tokio::time::sleep(POLL_EVERY).await,
+
+            Watch::Wayland { lines, .. } => {
+                if !matches!(lines.next_line().await, Ok(Some(_))) {
+                    *this = Watch::Polling;
+                }
+            }
+
+            Watch::Clipnotify => {
+                let status = Command::new("clipnotify").status().await;
+                if !matches!(status, Ok(status) if status.success()) {
+                    *this = Watch::Polling;
+                }
+            }
+
+        }
+    }
+
+}
+
+/// Whether `name` is an executable found on `PATH`.
+fn has(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .any(|dir| dir.join(name).is_file())
+}

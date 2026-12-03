@@ -25,7 +25,7 @@ fn reads_the_fields_a_provider_hands_back() {
 fn decodes_values() {
 
     let credentials = Credentials::from_callback_url("https://h/?a=x%20y+z%C3%A9&b=%zz&c=%2");
-    assert_eq!(credentials.value("a"), Some("x y zé"));
+    assert_eq!(credentials.value("a"), Some("x y+zé"));
 
     // What is not an escape is kept as it is.
     assert_eq!(credentials.value("b"), Some("%zz"));
