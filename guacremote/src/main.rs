@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
@@ -46,6 +46,11 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 /// Whether `--debug` was passed: besides the periodic [`Stats`], prints why a flow failed.
 static DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Whether an unprivileged ping socket could be made, the first time one was tried: once this
+/// says no, later echoes go straight to [`ping_command`] instead of retrying a socket that
+/// needs `net.ipv4.ping_group_range` to include this user and plainly does not have it.
+static ICMP_SOCKET_AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 
 /// What one of a TCP flow's messages asks the task driving its socket to do.
@@ -360,14 +365,22 @@ fn spawn_udp_reader(flow: FlowId, socket: Arc<UdpSocket>, outbox: Arc<Outbox>) -
 
 /// Sends one ICMP echo request for `addr`, and tells of the reply, if one comes within
 /// [`CONNECT_TIMEOUT`]. Falls back to the `ping` command when an unprivileged ping socket
-/// cannot be made at all, such as without `net.ipv4.ping_group_range` including this user.
-/// With `--debug`, a failure to even try is reported on stderr, since it would otherwise look
-/// just like a reply that never came.
+/// cannot be made at all, such as without `net.ipv4.ping_group_range` including this user, a
+/// check only ever made once, by [`ICMP_SOCKET_AVAILABLE`]. With `--debug`, a failure to even
+/// try is reported on stderr, since it would otherwise look just like a reply that never came.
 async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<Outbox>) {
 
+    if ICMP_SOCKET_AVAILABLE.get() == Some(&false) {
+        return ping_command(flow, addr, payload, outbox).await;
+    }
+
     let socket = match new_icmp_socket() {
-        Ok(socket) => socket,
+        Ok(socket) => {
+            ICMP_SOCKET_AVAILABLE.get_or_init(|| true);
+            socket
+        }
         Err(err) => {
+            ICMP_SOCKET_AVAILABLE.get_or_init(|| false);
             if DEBUG.load(Ordering::Relaxed) {
                 eprintln!("guacremote: no ping socket for {addr} ({err}); falling back to the ping command");
             }
@@ -406,7 +419,7 @@ async fn ping_command(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Ar
 
     let seconds = CONNECT_TIMEOUT.as_secs().to_string();
     let status = Command::new("ping")
-        .args(["-c", "1", "-W", &seconds, &addr.to_string()])
+        .args(["-n", "-c", "1", "-W", &seconds, &addr.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
