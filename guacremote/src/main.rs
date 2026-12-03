@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,9 @@ const CHUNK: usize = 600;
 
 /// How often [`Stats`] are printed, when enabled with `--debug`.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether `--debug` was passed: besides the periodic [`Stats`], prints why a flow failed.
+static DEBUG: AtomicBool = AtomicBool::new(false);
 
 
 /// What one of a TCP flow's messages asks the task driving its socket to do.
@@ -144,6 +148,7 @@ impl Stats {
 async fn main() {
 
     let debug = std::env::args().any(|arg| arg == "--debug");
+    DEBUG.store(debug, Ordering::Relaxed);
 
     let mut clipboard = Clipboard::new().expect("No clipboard on this desktop");
     let outbox = Arc::new(Outbox::default());
@@ -354,21 +359,68 @@ fn spawn_udp_reader(flow: FlowId, socket: Arc<UdpSocket>, outbox: Arc<Outbox>) -
 }
 
 /// Sends one ICMP echo request for `addr`, and tells of the reply, if one comes within
-/// [`CONNECT_TIMEOUT`].
+/// [`CONNECT_TIMEOUT`]. Falls back to the `ping` command when an unprivileged ping socket
+/// cannot be made at all, such as without `net.ipv4.ping_group_range` including this user.
+/// With `--debug`, a failure to even try is reported on stderr, since it would otherwise look
+/// just like a reply that never came.
 async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<Outbox>) {
 
-    let Ok(socket) = new_icmp_socket() else { return };
+    let socket = match new_icmp_socket() {
+        Ok(socket) => socket,
+        Err(err) => {
+            if DEBUG.load(Ordering::Relaxed) {
+                eprintln!("guacremote: no ping socket for {addr} ({err}); falling back to the ping command");
+            }
+            return ping_command(flow, addr, payload, outbox).await;
+        }
+    };
+
     let request = icmp_echo_request(&payload);
 
-    if socket.send_to(&request, &(addr, 0)).await.is_err() {
+    if let Err(err) = socket.send_to(&request, &(addr, 0)).await {
+        if DEBUG.load(Ordering::Relaxed) {
+            eprintln!("guacremote: could not send the ping to {addr}: {err}");
+        }
         return;
     }
 
     let mut buf = [0; 65535];
-    if let Ok(Ok(n)) = timeout(CONNECT_TIMEOUT, socket.recv(&mut buf)).await {
-        if n > 8 {
-            outbox.emit(Message::IcmpReply { flow, data: &buf[8..n] });
+    match timeout(CONNECT_TIMEOUT, socket.recv(&mut buf)).await {
+        Ok(Ok(n)) if n > 8 => outbox.emit(Message::IcmpReply { flow, data: &buf[8..n] }),
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) if DEBUG.load(Ordering::Relaxed) => {
+            eprintln!("guacremote: reading the ping reply from {addr} failed: {err}");
         }
+        Err(_) if DEBUG.load(Ordering::Relaxed) => {
+            eprintln!("guacremote: no ping reply from {addr} within {CONNECT_TIMEOUT:?}");
+        }
+        _ => {}
+    }
+
+}
+
+/// Pings `addr` with the `ping` command instead of a raw socket, and tells of a reply with
+/// `payload` echoed back unchanged, since this is only a reachability check: the command
+/// does not hand back the actual bytes a real reply carried.
+async fn ping_command(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<Outbox>) {
+
+    let seconds = CONNECT_TIMEOUT.as_secs().to_string();
+    let status = Command::new("ping")
+        .args(["-c", "1", "-W", &seconds, &addr.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
+
+    match status {
+        Ok(status) if status.success() => outbox.emit(Message::IcmpReply { flow, data: &payload }),
+        Ok(status) if DEBUG.load(Ordering::Relaxed) => {
+            eprintln!("guacremote: ping to {addr} failed ({status})");
+        }
+        Err(err) if DEBUG.load(Ordering::Relaxed) => {
+            eprintln!("guacremote: could not run the ping command for {addr}: {err}");
+        }
+        _ => {}
     }
 
 }
