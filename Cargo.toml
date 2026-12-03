@@ -1,5 +1,5 @@
 [workspace]
-members = ["guactun", "guacview", "b64tun"]
+members = ["guactun", "guacview", "b64tun", "guacremote"]
 resolver = "3"
 
 [workspace.package]

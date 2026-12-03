@@ -9,11 +9,14 @@
 //!
 //! A clipboard change is read right away when `wl-paste --watch` (Wayland) or `clipnotify`
 //! (X11) is there; otherwise the clipboard is read every [`POLL_EVERY`] instead.
+//!
+//! Passing `--debug` prints, every [`REPORT_EVERY`], how many messages and bytes have moved
+//! in each direction.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
 use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
@@ -36,6 +39,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many bytes of a TCP stream one `Data` message carries.
 const CHUNK: usize = 600;
+
+/// How often [`Stats`] are printed, when enabled with `--debug`.
+const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 
 /// What one of a TCP flow's messages asks the task driving its socket to do.
@@ -89,14 +95,62 @@ impl Outbox {
 
 }
 
+/// Counts of the messages and bytes moved through the clipboard in each direction, printed
+/// every [`REPORT_EVERY`] when `--debug` is passed on the command line.
+struct Stats {
+    started: Instant,
+    last_report: Instant,
+    received: u64,
+    received_bytes: u64,
+    sent: u64,
+    sent_bytes: u64,
+}
+
+impl Stats {
+
+    fn new() -> Self {
+        let now = Instant::now();
+        Stats { started: now, last_report: now, received: 0, received_bytes: 0, sent: 0, sent_bytes: 0 }
+    }
+
+    /// Counts one clipboard read that held new messages from the other side.
+    fn received(&mut self, messages: u64, bytes: usize) {
+        self.received += messages;
+        self.received_bytes += bytes as u64;
+    }
+
+    /// Counts one clipboard write carrying messages to the other side.
+    fn sent(&mut self, messages: u64, bytes: usize) {
+        self.sent += messages;
+        self.sent_bytes += bytes as u64;
+    }
+
+    fn report_if_due(&mut self) {
+        if self.last_report.elapsed() < REPORT_EVERY {
+            return;
+        }
+
+        self.last_report = Instant::now();
+        println!(
+            "guacremote: {} messages ({} bytes) from it, {} messages ({} bytes) to it, over {:.0?}",
+            self.received, self.received_bytes, self.sent, self.sent_bytes, self.started.elapsed(),
+        );
+
+    }
+
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+
+    let debug = std::env::args().any(|arg| arg == "--debug");
 
     let mut clipboard = Clipboard::new().expect("No clipboard on this desktop");
     let outbox = Arc::new(Outbox::default());
     let flows = Arc::new(Flows::default());
     let mut watch = Watch::start().await;
     let mut lines = LineBuffer::new();
+    let mut stats = Stats::new();
 
     // What was last read from the clipboard, and what was last written to it: a reply is not
     // read back as if it were a message from the other side.
@@ -110,11 +164,17 @@ async fn main() {
         if let Ok(text) = clipboard.get_text() {
             if Some(&text) != seen.as_ref() && Some(&text) != written.as_ref() {
 
+                let mut received = 0;
                 lines.push(text.as_bytes());
                 while let Some(message) = lines.next_message() {
                     if let Ok(message) = message {
                         handle(message, &outbox, &flows);
+                        received += 1;
                     }
+                }
+
+                if debug && received > 0 {
+                    stats.received(received, text.len());
                 }
 
                 seen = Some(text);
@@ -124,8 +184,15 @@ async fn main() {
 
         if let Some(text) = outbox.take() {
             if clipboard.set_text(text.clone()).is_ok() {
+                if debug {
+                    stats.sent(text.matches('\n').count() as u64, text.len());
+                }
                 written = Some(text);
             }
+        }
+
+        if debug {
+            stats.report_if_due();
         }
 
     }

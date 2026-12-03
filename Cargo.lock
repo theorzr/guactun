@@ -48,11 +48,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "b64tun"
 version = "0.1.0"
 dependencies = [
- "arboard",
  "base64",
  "libc",
  "smoltcp",
- "socket2",
  "tokio",
 ]
 
@@ -778,6 +776,16 @@ dependencies = [
  "libc",
  "pango-sys",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "guacremote"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "b64tun",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

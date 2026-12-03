@@ -5,12 +5,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-arboard.workspace = true
 base64.workspace = true
 libc.workspace = true
 smoltcp = { workspace = true, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
-socket2.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros", "io-util", "process"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }

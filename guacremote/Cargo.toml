@@ -1,0 +1,11 @@
+[package]
+name = "guacremote"
+description = "Remote end of the b64tun tunnel, reading and writing its messages through the OS clipboard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arboard.workspace = true
+b64tun.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros", "io-util", "process"] }

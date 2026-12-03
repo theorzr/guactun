@@ -8,9 +8,9 @@ that carries lines).
   everything as typed `Message`s, with a one-line ASCII encoding for text transports.
 - `python/remote.py`: the other end, Python 3 asyncio, standard library only. Needs no root, no
   TUN device and no network setup: it turns messages into ordinary sockets.
-- `src/bin/remote.rs`: the same other end, as a compiled binary (`cargo build -p b64tun --bin
-  remote`), reading and writing the messages through the OS clipboard directly (`arboard`),
-  rather than stdin/stdout.
+- `../guacremote/`: the same other end, as a compiled binary (`cargo build -p guacremote`),
+  reading and writing the messages through the OS clipboard directly (`arboard`), rather than
+  stdin/stdout. `--debug` prints packet and byte counts every 5 s.
 - `examples/stdio.rs`: a small program wiring the library to stdin/stdout.
 - `test.sh`: end-to-end test in a throwaway user+net namespace, no root required.
 
