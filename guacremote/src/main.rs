@@ -131,7 +131,7 @@ impl Stats {
         }
 
         self.last_report = Instant::now();
-        println!(
+        eprintln!(
             "guacremote: {} messages ({} bytes) from it, {} messages ({} bytes) to it, over {:.0?}",
             self.received, self.received_bytes, self.sent, self.sent_bytes, self.started.elapsed(),
         );
