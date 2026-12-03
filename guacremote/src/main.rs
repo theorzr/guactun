@@ -47,9 +47,9 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// Whether `--debug` was passed: besides the periodic [`Stats`], prints why a flow failed.
 static DEBUG: AtomicBool = AtomicBool::new(false);
 
-/// Whether an unprivileged ping socket could be made, the first time one was tried: once this
-/// says no, later echoes go straight to [`ping_command`] instead of retrying a socket that
-/// needs `net.ipv4.ping_group_range` to include this user and plainly does not have it.
+/// Whether an ICMP socket, ping or raw, could be made, the first time one was tried: once
+/// this says no, later echoes go straight to [`ping_command`] instead of retrying sockets that
+/// need `net.ipv4.ping_group_range` or `CAP_NET_RAW` and plainly have neither.
 static ICMP_SOCKET_AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 
@@ -364,10 +364,10 @@ fn spawn_udp_reader(flow: FlowId, socket: Arc<UdpSocket>, outbox: Arc<Outbox>) -
 }
 
 /// Sends one ICMP echo request for `addr`, and tells of the reply, if one comes within
-/// [`CONNECT_TIMEOUT`]. Falls back to the `ping` command when an unprivileged ping socket
-/// cannot be made at all, such as without `net.ipv4.ping_group_range` including this user, a
-/// check only ever made once, by [`ICMP_SOCKET_AVAILABLE`]. With `--debug`, a failure to even
-/// try is reported on stderr, since it would otherwise look just like a reply that never came.
+/// [`CONNECT_TIMEOUT`]. Falls back to the `ping` command when no [`IcmpSocket`] can be made
+/// at all, a check only ever made once, by [`ICMP_SOCKET_AVAILABLE`]. With `--debug`, a
+/// failure to even try is reported on stderr, since it would otherwise look just like a reply
+/// that never came.
 async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<Outbox>) {
 
     if ICMP_SOCKET_AVAILABLE.get() == Some(&false) {
@@ -390,7 +390,7 @@ async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<O
 
     let request = icmp_echo_request(&payload);
 
-    if let Err(err) = socket.send_to(&request, &(addr, 0)).await {
+    if let Err(err) = socket.socket.send_to(&request, &(addr, 0)).await {
         if DEBUG.load(Ordering::Relaxed) {
             eprintln!("guacremote: could not send the ping to {addr}: {err}");
         }
@@ -398,9 +398,13 @@ async fn icmp_echo(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Arc<O
     }
 
     let mut buf = [0; 65535];
-    match timeout(CONNECT_TIMEOUT, socket.recv(&mut buf)).await {
-        Ok(Ok(n)) if n > 8 => outbox.emit(Message::IcmpReply { flow, data: &buf[8..n] }),
-        Ok(Ok(_)) => {}
+    match timeout(CONNECT_TIMEOUT, socket.socket.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
+            let header = if socket.raw { ip_header_len(&buf[..n]) } else { 0 };
+            if n > header + 8 {
+                outbox.emit(Message::IcmpReply { flow, data: &buf[header + 8..n] });
+            }
+        }
         Ok(Err(err)) if DEBUG.load(Ordering::Relaxed) => {
             eprintln!("guacremote: reading the ping reply from {addr} failed: {err}");
         }
@@ -438,12 +442,34 @@ async fn ping_command(flow: FlowId, addr: Ipv4Addr, payload: Vec<u8>, outbox: Ar
 
 }
 
-/// An unprivileged "ping" socket, which needs `net.ipv4.ping_group_range` to include this
-/// user.
-fn new_icmp_socket() -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SocketProtocol::ICMPV4))?;
+/// An ICMP socket: an unprivileged ping socket, needing `net.ipv4.ping_group_range` to
+/// include this user, or, failing that, a raw socket, needing `CAP_NET_RAW` (granted to this
+/// binary with, for example, `setcap cap_net_raw+ep`). A reply on the raw socket carries its
+/// IP header along with it, which [`raw`](IcmpSocket::raw) says to skip; a reply on the ping
+/// socket does not.
+struct IcmpSocket {
+    socket: UdpSocket,
+    raw: bool,
+}
+
+/// Tries an unprivileged ping socket first, then a raw one; the error of whichever was tried
+/// last is the one returned, since by then it is the more informative of the two.
+fn new_icmp_socket() -> std::io::Result<IcmpSocket> {
+    match icmp_socket_of_type(Type::DGRAM) {
+        Ok(socket) => Ok(IcmpSocket { socket, raw: false }),
+        Err(_) => icmp_socket_of_type(Type::RAW).map(|socket| IcmpSocket { socket, raw: true }),
+    }
+}
+
+fn icmp_socket_of_type(kind: Type) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, kind, Some(SocketProtocol::ICMPV4))?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
+}
+
+/// The length of the IP header at the start of `packet`, from its IHL nibble.
+fn ip_header_len(packet: &[u8]) -> usize {
+    packet.first().map_or(0, |byte| (byte & 0x0F) as usize * 4)
 }
 
 /// An ICMP echo request of type 8, code 0, id 0 and sequence 1, carrying `payload`.
